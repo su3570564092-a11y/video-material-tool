@@ -4,7 +4,7 @@
   const PANEL_LEFT_KEY = `panelLeft_${window.location.hostname}`;
   const DEFAULT_BTN_OFFSET = { dx: 10, dy: 10 };
   const DRAG_THRESHOLD = 6;
-  const PROGRESS_POLL_MS = 1500;
+  const PROGRESS_POLL_MS = 800;
 
   const state = {
     videoOffset: { ...DEFAULT_BTN_OFFSET },
