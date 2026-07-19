@@ -1,0 +1,9 @@
+processed_videos/
+1/build/
+1/dist/
+1/*.zip
+1/ffmpeg.exe
+1/ffprobe.exe
+1/video_engine_settings.json
+__pycache__/
+*.py[cod]

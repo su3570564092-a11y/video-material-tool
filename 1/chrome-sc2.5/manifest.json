@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "素材下载",
+  "version": "2.3.0",
+  "description": "抓取网页视频直链并推送至本地高速下载与9:16剪辑引擎",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://compass.jinritemai.com/*",
+    "https://buyin.jinritemai.com/*",
+    "https://www.douyin.com/*",
+    "http://127.0.0.1:5000/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://compass.jinritemai.com/*",
+        "https://buyin.jinritemai.com/*",
+        "https://www.douyin.com/*"
+      ],
+      "js": [
+        "interceptor.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://compass.jinritemai.com/*",
+        "https://buyin.jinritemai.com/*",
+        "https://www.douyin.com/*"
+      ],
+      "js": [
+        "ui-utils.js",
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
