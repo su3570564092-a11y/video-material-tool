@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ctypes
@@ -49,6 +50,8 @@ MAX_DOWNLOAD_THREADS = 16
 MIN_CHUNK_SIZE = 4 * 1024 * 1024
 STREAM_CHUNK_SIZE = 512 * 1024
 REQUEST_TIMEOUT = (10, 120)
+DOWNLOAD_RETRIES = 3
+RETRY_BACKOFF_SECONDS = 1
 DEFAULT_AUDIO_BITRATE = 128_000
 MIN_VIDEO_BITRATE = 2_000_000  # 提升至2M高清及格线
 SIZE_TARGET_RATIO = 0.96
@@ -115,7 +118,17 @@ def fetch_douyin_direct_url(page_url: str, cookie: str, user_agent: str) -> str:
         'Referer': 'https://www.douyin.com/'
     }
     try:
-        resp = requests.get(page_url, headers=headers, timeout=10)
+        resp = None
+        for retry_index in range(DOWNLOAD_RETRIES):
+            try:
+                resp = requests.get(page_url, headers=headers, timeout=REQUEST_TIMEOUT)
+                break
+            except (requests.ConnectionError, requests.Timeout):
+                if retry_index + 1 >= DOWNLOAD_RETRIES:
+                    raise
+                time.sleep(RETRY_BACKOFF_SECONDS * (2 ** retry_index))
+        if resp is None:
+            return ''
         resp.raise_for_status()
         html = resp.text
         match = re.search(r'<script id="RENDER_DATA" type="application/json">(.*?)</script>', html)
@@ -332,6 +345,7 @@ def receive_download_signal():
                 task.get('titles_text', '').strip(),
                 task.get('cookie', ''),
                 task.get('user_agent', ''),
+                task.get('page_url', ''),
             ),
             daemon=True,
         ).start()
@@ -352,16 +366,27 @@ def prepare_target_paths(custom_path: str, subfolder_name: str):
         render_tmp = base_path + RENDER_TEMP_SUFFIX
         final_filepath = base_path + TARGET_SUFFIX
         raw_filepath = base_path + RAW_SUFFIX
-        if not any(os.path.exists(path) for path in (download_tmp, render_tmp, final_filepath, raw_filepath)):
-            return {
-                'target_dir': target_dir,
-                'sequence': sequence,
-                'download_tmp': download_tmp,
-                'render_tmp': render_tmp,
-                'final_filepath': final_filepath,
-                'raw_filepath': raw_filepath,
-            }
-        sequence += 1
+        if any(os.path.exists(path) for path in (render_tmp, final_filepath, raw_filepath)):
+            sequence += 1
+            continue
+
+        # Exclusive creation reserves this sequence atomically across download
+        # threads and even across multiple running engine processes.
+        try:
+            with open(download_tmp, 'xb'):
+                pass
+        except FileExistsError:
+            sequence += 1
+            continue
+
+        return {
+            'target_dir': target_dir,
+            'sequence': sequence,
+            'download_tmp': download_tmp,
+            'render_tmp': render_tmp,
+            'final_filepath': final_filepath,
+            'raw_filepath': raw_filepath,
+        }
 
 
 def write_titles_file_if_needed(target_dir: str, titles_text: str) -> None:
@@ -487,6 +512,13 @@ def download_with_ranges(video_url: str, temp_filepath: str, total_size: int, he
             if response.status_code != 206:
                 raise RuntimeError('服务端不支持稳定分片下载')
 
+            content_range = response.headers.get('content-range', '')
+            matched = re.match(r'bytes\s+(\d+)-(\d+)/(\d+|\*)$', content_range, re.IGNORECASE)
+            if not matched or int(matched.group(1)) != start_byte or int(matched.group(2)) != end_byte:
+                raise RuntimeError(
+                    f'分片响应范围错误: 请求 {start_byte}-{end_byte}，收到 {content_range or "空"}'
+                )
+
             offset = start_byte
             with open(temp_filepath, 'r+b') as file_obj:
                 for chunk in response.iter_content(STREAM_CHUNK_SIZE):
@@ -495,10 +527,18 @@ def download_with_ranges(video_url: str, temp_filepath: str, total_size: int, he
                             raise RuntimeError('手动取消')
                     if not chunk:
                         continue
+                    remaining = end_byte - offset + 1
+                    if len(chunk) > remaining:
+                        raise RuntimeError(f'分片数据超出范围: {start_byte}-{end_byte}')
                     file_obj.seek(offset)
                     file_obj.write(chunk)
                     offset += len(chunk)
                     update_downloaded(len(chunk))
+
+            if offset != end_byte + 1:
+                received = offset - start_byte
+                expected = end_byte - start_byte + 1
+                raise RuntimeError(f'分片下载不完整: 期望 {expected} 字节，实际 {received} 字节')
 
     futures = []
     with ThreadPoolExecutor(max_workers=thread_count) as executor:
@@ -581,9 +621,9 @@ def get_available_encoders(ffmpeg_path: str) -> set[str]:
         if not line or line.startswith('------'):
             continue
         parts = line.split()
-        if len(parts) >= 2 and parts[1].startswith('hevc_'):
+        if len(parts) >= 2 and parts[1].startswith(('h264_', 'hevc_')):
             encoders.add(parts[1])
-        elif len(parts) >= 2 and parts[1] == 'libx265':
+        elif len(parts) >= 2 and parts[1] in ('libx264', 'libopenh264', 'libx265'):
             encoders.add(parts[1])
     return encoders
 
@@ -609,18 +649,18 @@ def choose_video_encoder(ffmpeg_path: str):
 
     preferred = []
     if 'nvidia' in gpu_name:
-        preferred.extend(['hevc_nvenc'])
+        preferred.append('h264_nvenc')
     if 'intel' in gpu_name:
-        preferred.extend(['hevc_qsv'])
+        preferred.append('h264_qsv')
     if 'amd' in gpu_name or 'radeon' in gpu_name:
-        preferred.extend(['hevc_amf'])
-    preferred.extend(['hevc_nvenc', 'hevc_qsv', 'hevc_amf', 'libx265'])
+        preferred.append('h264_amf')
+    preferred.extend(['h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264', 'libopenh264'])
 
     for codec in preferred:
-        if codec in available or codec == 'libx265':
-            if codec == 'hevc_nvenc':
-                return codec, ['-preset', 'p4']  # 提升显卡画质预设
-            if codec == 'libx265':
+        if codec in available:
+            if codec == 'h264_nvenc':
+                return codec, ['-preset', 'p4']
+            if codec == 'libx264':
                 return codec, ['-preset', 'faster']
             return codec, []
 
@@ -794,6 +834,32 @@ def try_render_once(
         raise RuntimeError(stderr)
 
 
+def validate_rendered_video(filepath: str, ffmpeg_path: str) -> None:
+    """Reject container/bitstream corruption before exposing a finished file."""
+    metadata = probe_local_video(filepath)
+    if metadata['width'] != MAX_OUTPUT_WIDTH or metadata['height'] != MAX_OUTPUT_HEIGHT:
+        raise RuntimeError(
+            f'成片分辨率异常: {metadata["width"]}x{metadata["height"]}'
+        )
+    if metadata['duration'] <= 0:
+        raise RuntimeError('成片时长异常')
+
+    result = run_process([
+        ffmpeg_path,
+        '-hide_banner',
+        '-v', 'error',
+        '-xerror',
+        '-i', filepath,
+        '-map', '0:v:0',
+        '-an',
+        '-f', 'null',
+        os.devnull,
+    ])
+    if result.returncode != 0:
+        error_text = result.stderr.strip() or result.stdout.strip() or '视频解码失败'
+        raise RuntimeError(f'成片完整性校验失败: {error_text}')
+
+
 def render_video(download_tmp: str, render_tmp: str, final_filepath: str, source_size: int, video_title: str) -> str:
     ffmpeg_path = find_executable('ffmpeg')
     metadata = probe_local_video(download_tmp)
@@ -807,11 +873,17 @@ def render_video(download_tmp: str, render_tmp: str, final_filepath: str, source
 
     preferred_codec, preferred_args = choose_video_encoder(ffmpeg_path)
     available_encoders = get_available_encoders(ffmpeg_path)
+    if 'libx264' in available_encoders:
+        fallback_codec, fallback_args = 'libx264', ['-preset', 'faster']
+    elif 'libopenh264' in available_encoders:
+        fallback_codec, fallback_args = 'libopenh264', []
+    else:
+        fallback_codec, fallback_args = 'libx265', ['-preset', 'faster']
     
     time_args = ['-t', '300'] if duration > 300 else []
     
     attempts = []
-    for codec, args in ((preferred_codec, preferred_args), ('libx265', ['-preset', 'faster'])):
+    for codec, args in ((preferred_codec, preferred_args), (fallback_codec, fallback_args)):
         if codec in available_encoders or codec == preferred_codec:
             full_args = args + time_args
             if (codec, tuple(full_args)) not in {(c, tuple(a)) for c, a in attempts}:
@@ -859,6 +931,8 @@ def render_video(download_tmp: str, render_tmp: str, final_filepath: str, source
                         video_title,
                     )
 
+                update_progress(video_title, '校验成片完整性...')
+                validate_rendered_video(render_tmp, ffmpeg_path)
                 os.replace(render_tmp, final_filepath)
                 cleanup_file(download_tmp)
                 return codec
@@ -903,9 +977,25 @@ def validate_downloaded_video(filepath: str) -> None:
         raise RuntimeError('下载文件为 HTML 页面而非视频（CDN 可能返回了 403/404 错误页）')
 
 
+def is_retryable_network_error(error: Exception) -> bool:
+    if isinstance(error, (requests.ConnectionError, requests.Timeout)):
+        return True
+    message = str(error).lower()
+    return any(marker in message for marker in (
+        'httpsconnectionpool',
+        'connection reset',
+        'connection aborted',
+        'remote end closed',
+        'read timed out',
+        'connect timeout',
+        'name resolution',
+        'temporary failure',
+    ))
+
+
 def attempt_download(video_url: str, temp_filepath: str, video_title: str,
                      cookie: str, user_agent: str, referer: str = '') -> None:
-    """尝试使用指定 Referer 下载视频，403 时自动切换策略重试。"""
+    """Download with Referer fallbacks and bounded retries for transient failures."""
     referer_strategies = [
         referer or 'https://www.douyin.com/',
         '',                            # 无 Referer
@@ -922,70 +1012,85 @@ def attempt_download(video_url: str, temp_filepath: str, video_title: str,
 
     last_error = None
     for strategy_idx, ref in enumerate(unique_strategies):
-        with task_locks:
-            if video_title in cancel_flags:
-                raise RuntimeError('手动取消')
-
         headers = build_request_headers(cookie, user_agent, referer=ref)
-        try:
-            total_size, supports_range = probe_remote_file(video_url, headers)
-            thread_count = choose_thread_count(total_size, supports_range)
+        for retry_index in range(DOWNLOAD_RETRIES):
+            with task_locks:
+                if video_title in cancel_flags:
+                    raise RuntimeError('手动取消')
 
-            if strategy_idx > 0:
-                print(f"   ↳ 重试策略 #{strategy_idx + 1} Referer={ref or '(空)'}")
+            try:
+                total_size, supports_range = probe_remote_file(video_url, headers)
+                thread_count = choose_thread_count(total_size, supports_range)
 
-            if thread_count > 1:
-                print(f'   ↳ 已启用 {thread_count} 路高速拉取通道')
-                try:
-                    download_with_ranges(video_url, temp_filepath, total_size, headers, thread_count, video_title)
-                except Exception as e:
-                    cleanup_file(temp_filepath)
-                    if '手动取消' in str(e):
-                        raise
-                    print(f'   ↳ 分片下载失败，自动切回单通道: {short_error_message(e)}')
+                if strategy_idx > 0:
+                    print(f"   ↳ 重试策略 #{strategy_idx + 1} Referer={ref or '(空)'}")
+
+                if thread_count > 1:
+                    print(f'   ↳ 已启用 {thread_count} 路高速拉取通道')
+                    try:
+                        download_with_ranges(video_url, temp_filepath, total_size, headers, thread_count, video_title)
+                    except Exception as range_error:
+                        cleanup_file(temp_filepath)
+                        if '手动取消' in str(range_error):
+                            raise
+                        print(f'   ↳ 分片下载失败，自动切回单通道: {short_error_message(range_error)}')
+                        download_single_stream(video_url, temp_filepath, headers, video_title, total_size)
+                else:
+                    print('   ↳ 已切换为单通道直存模式')
                     download_single_stream(video_url, temp_filepath, headers, video_title, total_size)
-            else:
-                print('   ↳ 已切换为单通道直存模式')
-                download_single_stream(video_url, temp_filepath, headers, video_title, total_size)
 
-            actual_size = os.path.getsize(temp_filepath)
-            if total_size > 0 and actual_size != total_size:
-                raise RuntimeError(f'文件大小校验失败: 期望 {total_size}，实际 {actual_size}')
+                actual_size = os.path.getsize(temp_filepath)
+                if total_size > 0 and actual_size != total_size:
+                    raise RuntimeError(f'文件大小校验失败: 期望 {total_size}，实际 {actual_size}')
 
-            # 校验内容有效性
-            validate_downloaded_video(temp_filepath)
-            return  # 下载成功
+                validate_downloaded_video(temp_filepath)
+                return
 
-        except Exception as e:
-            cleanup_file(temp_filepath)
-            error_text = str(e)
-            if '手动取消' in error_text:
+            except Exception as error:
+                cleanup_file(temp_filepath)
+                error_text = str(error)
+                if '手动取消' in error_text:
+                    raise
+                last_error = error
+
+                forbidden = any(marker in error_text for marker in ('403', 'Forbidden', 'HTML 页面'))
+                if forbidden:
+                    print(f'   ↳ 策略 #{strategy_idx + 1} 遭遇 403/无效响应，尝试下一策略...')
+                    break
+
+                if is_retryable_network_error(error):
+                    if retry_index + 1 < DOWNLOAD_RETRIES:
+                        delay = RETRY_BACKOFF_SECONDS * (2 ** retry_index)
+                        update_progress(
+                            video_title,
+                            f'网络波动，{delay} 秒后重试 ({retry_index + 2}/{DOWNLOAD_RETRIES})',
+                        )
+                        print(f'   ↳ 网络请求失败，{delay} 秒后重试: {short_error_message(error)}')
+                        time.sleep(delay)
+                        continue
+                    raise RuntimeError(
+                        f'网络连接失败，已重试 {DOWNLOAD_RETRIES} 次；请检查网络后重新下载'
+                    ) from error
+
                 raise
-            last_error = e
-            # 仅对 403/Forbidden 错误尝试下一个策略
-            if '403' in error_text or 'Forbidden' in error_text or 'HTML 页面' in error_text:
-                print(f'   ↳ 策略 #{strategy_idx + 1} 遭遇 403/无效响应，尝试下一策略...')
-                continue
-            else:
-                raise  # 非 403 错误直接抛出
 
     raise last_error or RuntimeError('所有下载策略均已耗尽')
 
 
 def download_video_task(video_url: str, video_title: str, save_path: str, subfolder_name: str, titles_text: str,
-                        cookie: str = '', user_agent: str = '') -> None:
-    import time
-    task_id = f"{video_title}_{int(time.time() * 1000)}"
+                        cookie: str = '', user_agent: str = '', page_url: str = '') -> None:
     update_progress(video_title, '准备中...')
 
     paths = None
     try:
         video_url = normalize_video_url(video_url)
+        page_url = normalize_video_url(page_url)
         if not video_url:
             raise ValueError('未提供可下载的视频地址')
-            
+
         # 终极后端保底解析
         if 'douyin.com/video/' in video_url or 'douyin.com/discover' in video_url or 'modal_id=' in video_url:
+            page_url = video_url
             update_progress(video_title, '后端解析网页源码中...')
             parsed_url = fetch_douyin_direct_url(video_url, cookie, user_agent)
             video_url = normalize_video_url(parsed_url)
@@ -998,7 +1103,17 @@ def download_video_task(video_url: str, video_title: str, save_path: str, subfol
         print(f"   ↳ 最终目录: {paths['target_dir']}")
         print(f"   ↳ 文件序号: {paths['sequence']}")
 
-        attempt_download(video_url, paths['download_tmp'], video_title, cookie, user_agent)
+        try:
+            attempt_download(video_url, paths['download_tmp'], video_title, cookie, user_agent)
+        except Exception as first_error:
+            if not page_url or 'douyin.com' not in page_url or '手动取消' in str(first_error):
+                raise
+            update_progress(video_title, '直链失效，正在刷新地址...')
+            refreshed_url = normalize_video_url(fetch_douyin_direct_url(page_url, cookie, user_agent))
+            if not refreshed_url or refreshed_url == video_url:
+                raise first_error
+            print('   ↳ 已从页面刷新视频直链，重新下载')
+            attempt_download(refreshed_url, paths['download_tmp'], video_title, cookie, user_agent)
 
         update_progress(video_title, '排队等待剪辑')
         actual_size = os.path.getsize(paths['download_tmp'])

@@ -688,7 +688,8 @@
           subfolder_name: userSubfolder,
           titles_text: userTitles,
           cookie: document.cookie,
-          user_agent: navigator.userAgent
+          user_agent: navigator.userAgent,
+          page_url: window.location.href
         })
       })
         .then((response) => {
